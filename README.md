@@ -33,7 +33,13 @@ pnpm cli --help     # tsx 跑 CLI（开发模式）
 
 ## 配置
 
-默认配置见 [`config/default.yaml`](./config/default.yaml)。环境变量前缀 `SKILL_EVOL_` 可覆盖任意字段（如 `SKILL_EVOL_ITERATION_ROUNDS=3`）。
+默认配置见 [`config/default.yaml`](./config/default.yaml)。环境变量前缀 `SKILL_EVOL_`，**用双下划线 `__` 分隔嵌套字段**（单下划线保留作为键名内部分隔符，如 `audit_checks`）。
+
+```bash
+SKILL_EVOL_ITERATION__ROUNDS=3                       # 覆盖 iteration.rounds
+SKILL_EVOL_LLM__MODEL=claude-opus-4-9                # 覆盖 llm.model
+SKILL_EVOL_QUALITY_GATE__PASS_RATES__NEW_CASE=0.9    # 覆盖 quality_gate.pass_rates.new_case
+```
 
 需要 Anthropic API key：
 
