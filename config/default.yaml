@@ -1,0 +1,62 @@
+# Skill evolution pipeline configuration
+# All values are defaults; override via env vars (prefix SKILL_EVOL_) or --config <path>.
+
+api:
+  # External change-request service. Leave empty to disable HTTP polling (CLI mode still works).
+  base_url: ''
+  poll_path: '/api/skill-tuning/change-requests/pending'
+  update_path: '/api/skill-tuning/change-requests/{id}/status'
+  timeout_seconds: 30
+
+cron:
+  # node-cron expression; default every 30 minutes.
+  schedule: '*/30 * * * *'
+
+llm:
+  # Main model used by skill_modifier / strategy_generator / trace_analyzer / skill_patcher.
+  model: 'claude-opus-4-7'
+  max_tokens: 8192
+  # Independent-session model used by auditor and grader (kept context-clean).
+  isolated_model: 'claude-sonnet-4-6'
+  # Optional separate judge model (currently aliased to isolated_model).
+  judge_model: 'claude-sonnet-4-6'
+
+quality_gate:
+  pass_rates:
+    new_case: 0.85       # closed interval >=
+    regression: 0.90     # closed interval >=
+    delta: 0.10          # with_skill - without_skill, closed interval >=
+  max_retries: 3         # 0 = fail immediately on first quality-gate miss
+
+iteration:
+  rounds: 2              # R: outer iteration rounds
+  explore_width: 4       # K: parallel strategies per round
+  max_audit_retries: 2   # patch+audit inner-loop retry budget per round
+  round_timeout: 1800    # seconds per round (hard cap)
+  pipeline_timeout: 7200 # seconds for full iterative pipeline
+  simple_types:
+    - fix_output
+    - adjust_trigger
+  iterative_types:
+    - enhance_rule
+    - add_rule
+  # Audit checks 8/9 (Primary-Action Hoisting / Silent-Bypass) are deployment-specific;
+  # disable for pure-text generic skills if they false-positive.
+  audit_checks:
+    enable_check_8: true
+    enable_check_9: true
+
+webhook:
+  url: ''                # alarm webhook for failed / orphan / push_failed; empty = disabled
+
+paths:
+  backup_dir: '.backup'           # backups isolated by run_id / cr_id
+  state_dir: 'automation/state'   # one JSON per change request
+  evals_root: 'evals'              # per-skill eval set root
+  runs_root: 'runs'                # per-run artifact root
+
+orphan:
+  ttl_seconds: 7200      # processing/iterating older than this is reaped to error
+
+logging:
+  level: 'info'          # pino level: trace|debug|info|warn|error|fatal

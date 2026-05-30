@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Test outputs
+coverage/
+.nyc_output/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+pnpm-debug.log*
+
+# Pipeline runtime artifacts
+runs/
+.backup/
+automation/state/
+**/.rolled_back
+
+# Local env / secrets
+.env
+.env.*
+!.env.example
+
+# Temp
+*.tmp
+*.swp
+.tmp/
+
+# Docs are tracked separately — not committed via skill-evol commits
+docs/
