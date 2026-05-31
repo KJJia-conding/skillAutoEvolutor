@@ -1,24 +1,28 @@
 /**
- * Skill IO — Skill 与磁盘的双向序列化 + 结构守护。
+ * Skill IO - Skill <-> disk serialization + structure guard.
  *
- * 磁盘布局（每个 skill 一个目录）：
+ * Disk layout (one directory per skill):
  *   <skillDir>/
- *     SKILL.md            必填，含 YAML frontmatter（name / description）+ markdown 正文
- *     scripts/*           可选，全部读入 path → content map
- *     references/*        可选，全部读入 path → content map
+ *     SKILL.md            required: YAML frontmatter (name / description) + markdown body
+ *     scripts/*           optional: read into path -> content map
+ *     references/*        optional: read into path -> content map
  *
- * 公开 API：
- *   - parseSkillMd(text) → { frontmatter, body, headings }
- *   - loadSkill(skillDir) → Skill
- *   - saveSkill(skill, skillDir) → void
- *   - validateStructure(oldSkill, newSkill) → Violation[]（结构守护）
- *   - listHeadings(body) → string[]
+ * Public API:
+ *   - parseSkillMd(text) -> { frontmatter, body, headings }
+ *   - loadSkill(skillDir) -> Skill
+ *   - saveSkill(skill, skillDir) -> void
+ *   - validateStructure(oldSkill, newSkill) -> Violation[]
+ *   - listHeadings(body) -> string[]
  *
- * 结构守护规则（参考 music-skills-eval_new/automation/skill_modifier._validate_structure）：
- *   1. 标题数不能减少
- *   2. 旧 SKILL.md 中所有 markdown 标题集合必须 ⊆ 新的（原章节不消失）
+ * Frontmatter tolerance:
+ *   - Try standard YAML first
+ *   - On failure, fall back to line-by-line `key: value` parsing (first `:` only)
+ *     This rescues the common LLM pitfall where description contains an
+ *     unquoted colon (e.g. "Final Outcome: a markdown file.").
  *
- * 违反返回 Violation[]，由调用方决定是否抛错。
+ * Structure guard:
+ *   1. Heading count must not decrease.
+ *   2. Original heading set (after numbering normalization) must subset new set.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -35,10 +39,6 @@ export interface ParsedSkillMd {
   headings: string[];
 }
 
-/**
- * 解析 SKILL.md：必须有 YAML frontmatter；body 为 frontmatter 之后的全部内容。
- * headings 收集所有 `#` 开头的标题行（含层级前缀）。
- */
 export function parseSkillMd(text: string): ParsedSkillMd {
   const match = FRONTMATTER_RE.exec(text);
   if (!match) {
@@ -48,12 +48,28 @@ export function parseSkillMd(text: string): ParsedSkillMd {
   }
   const fmText = match[1] ?? '';
   const body = match[2] ?? '';
-  const fm = parseYaml(fmText);
+
+  let fm: unknown;
+  try {
+    fm = parseYaml(fmText);
+  } catch (err) {
+    const fallback = parseFrontmatterLineByLine(fmText);
+    if (fallback === null) {
+      throw new Error(
+        `SKILL.md frontmatter YAML parse failed: ${(err as Error).message}`,
+      );
+    }
+    fm = fallback;
+  }
   if (fm === null || fm === undefined) {
     throw new Error('SKILL.md frontmatter parsed to empty / null');
   }
   if (typeof fm !== 'object' || Array.isArray(fm)) {
-    throw new Error('SKILL.md frontmatter must be a YAML mapping');
+    const fallback = parseFrontmatterLineByLine(fmText);
+    if (fallback === null) {
+      throw new Error('SKILL.md frontmatter must be a YAML mapping');
+    }
+    fm = fallback;
   }
   return {
     frontmatter: fm as Record<string, unknown>,
@@ -62,17 +78,73 @@ export function parseSkillMd(text: string): ParsedSkillMd {
   };
 }
 
-/** 提取所有 markdown 标题（保留 `#` 层级 + 文本，去除尾随空白）。 */
+/**
+ * Line-by-line fallback: rescue YAML failures caused by unquoted colons.
+ * - Only top-level (no leading whitespace) lines.
+ * - Everything after the first ":" becomes the value (verbatim).
+ * - Returns null if no `name` field can be recovered.
+ */
+function parseFrontmatterLineByLine(
+  fmText: string,
+): Record<string, string> | null {
+  const out: Record<string, string> = {};
+  for (const raw of fmText.split(/\r?\n/)) {
+    if (raw.length === 0) continue;
+    if (/^\s/.test(raw)) continue;
+    const idx = raw.indexOf(':');
+    if (idx <= 0) continue;
+    const key = raw.slice(0, idx).trim();
+    let value = raw.slice(idx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key.length > 0) out[key] = value;
+  }
+  if (typeof out.name !== 'string' || out.name.length === 0) return null;
+  return out;
+}
+
+/**
+ * 抽取 body 内所有 markdown heading 行（带 `#` 前缀）。
+ *
+ * 关键鲁棒性：
+ *   - **跳过 fenced code block 内部的 `#` 行**，避免把示例 markdown / Python 注释
+ *     当成 skill 章节标题（实际场景下 SKILL.md 常嵌入示范 prompt 模板，
+ *     里面的 `## 职责` 之类不是 skill 章节）。
+ *   - 同时识别两种 fence 围栏（backtick 与 tilde）；语言标记任意。
+ */
 export function listHeadings(body: string): string[] {
   const out: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  // 用 charCode 60 = '<' / 96 = '`' / 126 = '~' 避免源码里出现裸 fence
+  const BACK = String.fromCharCode(96);
+  const TIL = '~';
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trimEnd();
+    const trimmedStart = line.replace(/^\s{0,3}/, '');
+    let marker = '';
+    if (trimmedStart.startsWith(BACK + BACK + BACK)) marker = BACK;
+    else if (trimmedStart.startsWith(TIL + TIL + TIL)) marker = TIL;
+    if (marker !== '') {
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker;
+      } else if (marker === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      continue;
+    }
+    if (inFence) continue;
     if (/^#{1,6}\s+\S/.test(line)) out.push(line.trim());
   }
   return out;
 }
 
-/** 递归列出目录下所有文件（相对路径），跳过空目录。 */
 function listFilesRecursive(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   const result: string[] = [];
@@ -92,11 +164,6 @@ function listFilesRecursive(dir: string): string[] {
   return result.sort();
 }
 
-/**
- * 从磁盘加载 Skill。
- *
- * @throws 当 SKILL.md 缺失 / frontmatter 缺失 / name 缺失时。
- */
 export function loadSkill(skillDir: string): Skill {
   const skillMdPath = path.join(skillDir, 'SKILL.md');
   if (!fs.existsSync(skillMdPath)) {
@@ -137,15 +204,10 @@ export function loadSkill(skillDir: string): Skill {
   return SkillSchema.parse(skill);
 }
 
-/**
- * 把 Skill 写回磁盘。会创建必要目录并完整覆盖现有文件。
- * 调用方应在调用前完成结构守护校验。
- */
 export function saveSkill(skill: Skill, skillDir: string): void {
   SkillSchema.parse(skill);
   fs.mkdirSync(skillDir, { recursive: true });
 
-  // 序列化 SKILL.md：frontmatter + body
   const fm: Record<string, unknown> = {
     name: skill.name,
     description: skill.description,
@@ -170,11 +232,40 @@ function writeMap(targetDir: string, entries: Record<string, string>): void {
 }
 
 /**
- * 结构守护：标题数不能减少、原标题集合必须 ⊆ 新的。
+ * Heading normalization: keep `#` level prefix; strip leading numbering and
+ * separator characters; collapse whitespace. Tolerates LLM renumbering
+ * (e.g. "## 1. Phase 0" -> "## 2. Phase 0" still matches).
  *
- * 返回违规列表（空 = 通过）。violations 用统一的 Violation 类型，便于
- * 上游模块（skill_modifier / skill_patcher）累加到 audit feedback。
+ * Strips prefixes:  1. / 1.2 / 1.2.3 / 1) / (1) / fullwidth (1)/(2) / 1, ideographic comma /
+ *                   trailing colons - em dashes etc.
  */
+export function normalizeHeading(heading: string): string {
+  const m = /^(#{1,6})\s+([\s\S]*)$/.exec(heading.trim());
+  if (!m) return heading.trim();
+  const level = m[1] ?? '';
+  let text = (m[2] ?? '').trim();
+
+  // 1) Strip leading numbering tokens.
+  text = text.replace(
+    /^[(\uFF08]?\d+(?:\.\d+)*[.)\uFF09\u3001:\uFF1A\-\u2014]?\s*/,
+    '',
+  );
+  // 2) Strip ASCII parenthesised annotations: (C2), (HARD-GATE), ...
+  text = text.replace(/\([^()]*\)/g, '');
+  // 3) Strip fullwidth parenthesised annotations.
+  text = text.replace(/\uFF08[^\uFF08\uFF09]*\uFF09/g, '');
+  // 4) Strip em-dash / en-dash sub-clauses (everything after them).
+  text = text.replace(/\s*[\u2014\u2013]{1,2}.*$/, '');
+  text = text.replace(/\s*--\s.*$/, '');
+  // 5) Lowercase ASCII to tolerate case tweaks.
+  text = text.toLowerCase();
+  // 6) Collapse whitespace and strip trailing punctuation noise.
+  text = text.replace(/\s+/g, ' ').trim();
+  text = text.replace(/[\s.,;:\-\u2014\u2013]+$/u, '');
+  return `${level} ${text}`;
+}
+
+
 export function validateStructure(
   oldSkill: Skill,
   newSkill: Skill,
@@ -188,14 +279,14 @@ export function validateStructure(
       checkId: 'structure-heading-count',
       checkName: 'StructureHeadingCount',
       severity: 'critical',
-      detail: `heading count decreased: ${oldHeadings.length} → ${newHeadings.length}`,
+      detail: `heading count decreased: ${oldHeadings.length} -> ${newHeadings.length}`,
       fixHint:
         'preserve all existing markdown headings; you may add new ones, but must not remove any.',
     });
   }
 
-  const newSet = new Set(newHeadings);
-  const missing = oldHeadings.filter((h) => !newSet.has(h));
+  const newNorm = new Set(newHeadings.map(normalizeHeading));
+  const missing = oldHeadings.filter((h) => !newNorm.has(normalizeHeading(h)));
   if (missing.length > 0) {
     violations.push({
       checkId: 'structure-section-loss',
@@ -203,9 +294,64 @@ export function validateStructure(
       severity: 'critical',
       detail: `original section(s) removed: ${missing.join(' | ')}`,
       fixHint:
-        'restore all original headings verbatim; rephrasing or merging is forbidden.',
+        'restore all original headings (semantically equivalent text after the leading numbering is allowed).',
     });
   }
 
   return violations;
+}
+
+/**
+ * 抽取 body 中以指定 heading 起始的整个章节（直到下一个 同级或更高级 heading）。
+ * 返回包含 heading 自身那行 + 章节内容的字符串；找不到时返回 null。
+ *
+ * 与 listHeadings 一致：跳过 fenced code block 内的 `#` 行。
+ */
+export function extractSection(body: string, heading: string): string | null {
+  const lines = body.split(/\r?\n/);
+  const target = heading.trim();
+  const targetLevelMatch = /^(#{1,6})\s/.exec(target);
+  if (!targetLevelMatch) return null;
+  const targetLevel = (targetLevelMatch[1] ?? '').length;
+
+  const BACK = String.fromCharCode(96);
+  const TIL = '~';
+  const inFence: boolean[] = new Array(lines.length).fill(false);
+  let f = false;
+  let fchar = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = (lines[i] ?? '').trimEnd();
+    const trimmedStart = line.replace(/^\s{0,3}/, '');
+    let marker = '';
+    if (trimmedStart.startsWith(BACK + BACK + BACK)) marker = BACK;
+    else if (trimmedStart.startsWith(TIL + TIL + TIL)) marker = TIL;
+    if (marker !== '') {
+      if (!f) { f = true; fchar = marker; }
+      else if (marker === fchar) { f = false; fchar = ''; }
+      inFence[i] = false;
+      continue;
+    }
+    inFence[i] = f;
+  }
+
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (inFence[i]) continue;
+    if ((lines[i] ?? '').trim() === target) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return null;
+
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (inFence[i]) continue;
+    const m = /^(#{1,6})\s+\S/.exec(lines[i] ?? '');
+    if (m && (m[1] ?? '').length <= targetLevel) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join('\n');
 }

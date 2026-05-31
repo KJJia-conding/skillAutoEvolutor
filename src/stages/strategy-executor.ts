@@ -98,7 +98,14 @@ async function runSingle(opts: SingleOpts): Promise<TrialResult> {
       tokensUsed: 0,
       turns: countTurns(events),
       wallClockSeconds: r.wallClockSeconds,
-      metadata: r.timedOut ? { timedOut: true } : {},
+      metadata: {
+        ...(r.timedOut ? { timedOut: true } : {}),
+        ...(r.spawnError !== undefined ? { spawnError: r.spawnError } : {}),
+        ...(r.stderr !== undefined ? { stderr: r.stderr } : {}),
+        ...(r.exitCode !== null && r.exitCode !== 0
+          ? { exitCode: r.exitCode }
+          : {}),
+      },
     };
     const grade = await opts.grader(trace, opts.strategy);
     return {

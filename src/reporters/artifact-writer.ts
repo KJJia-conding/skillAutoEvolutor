@@ -33,6 +33,15 @@ export class ArtifactWriter {
     return this.writeJson(dir, name, data);
   }
 
+  /** 单轮原始文本产物（不做 JSON 序列化）。 */
+  writeIterRaw(iter: number, name: string, content: string): string {
+    const dir = path.join(this.runDir, `iter-${iter}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, content, 'utf-8');
+    return filePath;
+  }
+
   /** finalize 产物。 */
   writeFinal(name: string, data: unknown | string): string {
     const dir = path.join(this.runDir, '99_final');

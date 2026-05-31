@@ -144,13 +144,27 @@ async function runRounds(ctx: RoundsCtx): Promise<IterativeResult> {
     // 3) contrast
     const success = trials.filter((t) => t.passed);
     const failure = trials.filter((t) => !t.passed);
-    const delta = await traceAnalyzer.contrast({
-      successTraces: success.map((t) => t.trace),
-      failureTraces: failure.map((t) => t.trace),
-      currentSkill,
-      iteration: r,
-      llm: ctx.deps.llm,
-    });
+    let delta;
+    try {
+      delta = await traceAnalyzer.contrast({
+        successTraces: success.map((t) => t.trace),
+        failureTraces: failure.map((t) => t.trace),
+        currentSkill,
+        iteration: r,
+        llm: ctx.deps.llm,
+      });
+    } catch (err) {
+      // contrast 抛错（解析失败 / LLM 调用失败）→ 本轮短路，但不影响下一轮
+      ctx.log.warn(
+        { r, err: err instanceof Error ? err.message : String(err) },
+        'iter_contrast_failed_fallback_to_skip',
+      );
+      ctx.writer.writeIter(r, '03_delta_error.json', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      prevTraces = trials.map((t) => ({ trace: t.trace, passed: t.passed }));
+      continue;
+    }
     ctx.writer.writeIter(r, '03_delta.json', delta);
 
     // 4) audit-loop（要求 currentSkill !== null；bootstrap 时 currentSkill 为 placeholder）
@@ -166,15 +180,30 @@ async function runRounds(ctx: RoundsCtx): Promise<IterativeResult> {
       trials,
       llm: ctx.deps.llm,
       config: ctx.config,
+      onPatchAttempt: (info) => {
+        const tag = info.parsedOk ? 'ok' : `fail-${info.failureReason ?? 'unknown'}`;
+        ctx.writer.writeIterRaw(
+          r,
+          `patch_attempt_${info.attempt}_${tag.replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`,
+          info.rawText,
+        );
+      },
     });
 
     if (loopOut.kind === 'short_circuit') {
       ctx.writer.writeIter(r, '06_short_circuit.json', {
         reason: loopOut.reason,
         attempts: loopOut.attempts,
+        detail: loopOut.detail,
+        lastViolations: loopOut.lastViolations,
       });
       ctx.log.warn(
-        { r, reason: loopOut.reason, attempts: loopOut.attempts },
+        {
+          r,
+          reason: loopOut.reason,
+          attempts: loopOut.attempts,
+          detail: loopOut.detail,
+        },
         'iter_short_circuit',
       );
       // 不 accept，但保留 prevTraces 让下一轮 stress-test

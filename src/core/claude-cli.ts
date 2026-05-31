@@ -16,7 +16,6 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-
 export interface ClaudeStreamEvent {
   type: string;
   /** 任意子字段；不同 event 类型携带不同 payload。 */
@@ -56,6 +55,10 @@ export interface ClaudeRunResult {
   wallClockSeconds: number;
   /** 是否因超时被强杀。 */
   timedOut: boolean;
+  /** spawn 启动失败信息（ENOENT / EACCES / EINVAL 等）；正常调用为 undefined。 */
+  spawnError?: string;
+  /** 子进程 stderr 前 4KB；正常调用为 undefined。 */
+  stderr?: string;
 }
 
 /** 抽象出的 CLI 接口，便于测试注入 stub。 */
@@ -65,6 +68,68 @@ export interface IClaudeCli {
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_EVENTS_CAP = 5000; // 防止异常输出爆内存
+
+/**
+ * 在 PATH 上解析二进制完整路径。Windows 下 npm/winget shim 是 .cmd，
+ * Node.spawn 不开 shell 时不会自动追加后缀；这里手工尝试常见后缀。
+ *
+ * 找到则返回绝对路径；找不到返回 null。
+ */
+export function resolveBin(name: string): string | null {
+  const isWin = process.platform === 'win32';
+  const exts = isWin
+    ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.toLowerCase())
+    : [''];
+  // 已带后缀 / 已是绝对路径
+  if (path.isAbsolute(name) && fs.existsSync(name)) return name;
+
+  const dirs = (process.env.PATH ?? '').split(path.delimiter);
+  for (const dir of dirs) {
+    if (dir.length === 0) continue;
+    for (const ext of exts) {
+      const cand = path.join(dir, `${name}${ext}`);
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 从 npm/winget 生成的 .cmd / .bat shim 中解析其真正调用的 `cli.js` 绝对路径。
+ *
+ * 典型 shim：
+ *
+ *   "%_prog%"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+ *
+ * 思路：读取 shim 文本，找第一个 `<dp0>...\xxx.js`（或绝对 .js 路径），
+ * 把 `%dp0%` / `"%dp0%\` 替换成 shim 自身所在目录。匹配不到返回 null。
+ */
+export function resolveCliJsFromShim(shimPath: string): string | null {
+  try {
+    const body = fs.readFileSync(shimPath, 'utf-8');
+    const dp0 = path.dirname(shimPath);
+    // 优先匹配 "%dp0%\..."
+    const m1 = body.match(/"%dp0%\\([^"]+\.js)"/i);
+    if (m1) {
+      const rel = m1[1] as string;
+      const abs = path.join(dp0, rel);
+      if (fs.existsSync(abs)) return abs;
+    }
+    // 其次匹配未带引号的绝对 .js 路径
+    const m2 = body.match(/([A-Za-z]:\\[^\s"]+?\.js)/);
+    if (m2) {
+      const abs = m2[1] as string;
+      if (fs.existsSync(abs)) return abs;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export class TimeoutError extends Error {
   constructor(ms: number) {
@@ -162,8 +227,51 @@ export function isSkillTrigger(
   return false;
 }
 
-/** 从事件中提取文本增量（兼容 text_delta / content_block_delta 等）。 */
+/**
+ * 从事件中提取文本增量。兼容 Claude Code CLI 的 stream-json 格式：
+ *
+ *   1. result 事件：`{"type":"result","result":"<final text>"}` —— 最终汇总
+ *   2. assistant 事件：`{"type":"assistant","message":{"content":[{"type":"text","text":"..."}, ...]}}`
+ *   3. stream_event 包装：`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"..."}}}`
+ *   4. 早期 / 直接形态：`{"type":"text","text":"..."}` 或 `{"delta":{"text":"..."}}`
+ */
 export function extractText(ev: ClaudeStreamEvent): string {
+  // 1. result 事件携带完整最终输出
+  if (ev.type === 'result' && typeof ev.result === 'string') {
+    return ev.result;
+  }
+
+  // 2. assistant 事件（claude code CLI 在每个 turn 末尾发一次）
+  if (ev.type === 'assistant') {
+    const msg = ev.message;
+    if (msg !== null && typeof msg === 'object') {
+      const content = (msg as Record<string, unknown>).content;
+      if (Array.isArray(content)) {
+        const parts: string[] = [];
+        for (const block of content) {
+          if (block !== null && typeof block === 'object') {
+            const b = block as Record<string, unknown>;
+            if (b.type === 'text' && typeof b.text === 'string') {
+              parts.push(b.text);
+            }
+          }
+        }
+        if (parts.length > 0) return parts.join('');
+      }
+    }
+    return '';
+  }
+
+  // 3. stream_event 包装：递归取内层 event.delta.text
+  if (ev.type === 'stream_event') {
+    const inner = ev.event;
+    if (inner !== null && typeof inner === 'object') {
+      return extractText(inner as ClaudeStreamEvent);
+    }
+    return '';
+  }
+
+  // 4. 直接形态
   if (ev.type === 'text' && typeof ev.text === 'string') return ev.text;
   const delta = ev.delta;
   if (delta !== null && typeof delta === 'object') {
@@ -196,23 +304,58 @@ export class SpawnClaudeCli implements IClaudeCli {
       cleanupCmd = tmp.cleanup;
     }
 
+    // claude CLI 的 stream-json 输出强制要求 --verbose；否则 stream 在结束前
+    // 不会逐行 flush，外层流式解析得到 0 行。
     const args = [
       '-p',
       opts.query,
       '--output-format',
       'stream-json',
+      '--verbose',
       '--include-partial-messages',
       ...(opts.extraArgs ?? []),
     ];
 
     const start = Date.now();
-    const child: ChildProcess = spawn(bin, args, {
+    // Windows 上 `claude` 通常是 `claude.cmd` shim；Node spawn 在不开 shell 时
+    // 不会自动解析 .cmd/.bat/.exe 后缀。开 shell 又会把数组参数二次分词，
+    // 而 cmd /c "<line>" 还会在 query 中的 LF 字符处截断命令——这正是
+    // 含多行 query 时子进程"静默无输出"的根因。
+    //
+    // 解决：直接定位 .cmd shim 内部的 cli.js，改用 `node <cli.js> ...` 启动；
+    // spawn 不开 shell，参数数组原样透传，多行 query 不再被破坏。
+    const resolved = resolveBin(bin) ?? bin;
+    let actualBin = resolved;
+    let actualArgs = args;
+    let useShell = false;
+    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved)) {
+      const cliJs = resolveCliJsFromShim(resolved);
+      if (cliJs !== null) {
+        // 不走 shell：用 node 直接启动 cli.js，避免 cmd 解析 query 中 LF。
+        actualBin = process.execPath; // 当前 node 二进制
+        actualArgs = [cliJs, ...args];
+        useShell = false;
+      } else {
+        // 兜底：仍走 shell，但 query 单独 quote。多行 query 在此路径下仍可能丢。
+        const escaped = args
+          .map((a) => (a.includes(' ') || a.includes('"') ? `"${a.replace(/"/g, '\\"')}"` : a))
+          .join(' ');
+        actualBin = `"${resolved}" ${escaped}`;
+        actualArgs = [];
+        useShell = true;
+      }
+    }
+
+    const child: ChildProcess = spawn(actualBin, actualArgs, {
       cwd: opts.projectRoot,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      shell: useShell,
+      windowsVerbatimArguments: useShell,
     });
 
     let timedOut = false;
+    let spawnError: string | null = null;
     const timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -223,16 +366,36 @@ export class SpawnClaudeCli implements IClaudeCli {
     }, timeoutMs);
 
     const events: ClaudeStreamEvent[] = [];
-    const textParts: string[] = [];
+    /** 增量文本（来自 stream_event.event.delta.text），用于实时进度。 */
+    const deltaParts: string[] = [];
+    /** 最终汇总文本（来自 result 事件），优先级最高。 */
+    let resultText: string | null = null;
+    /** assistant 完整消息文本（result 缺失时兜底）。 */
+    const assistantParts: string[] = [];
+
     let triggered = false;
     let buffer = '';
+    let stderrBuf = '';
 
     const onLine = (line: string): void => {
       const ev = parseStreamLine(line);
       if (ev === null) return;
       if (events.length < MAX_EVENTS_CAP) events.push(ev);
-      const txt = extractText(ev);
-      if (txt.length > 0) textParts.push(txt);
+
+      // 优先 result（最终汇总）
+      if (ev.type === 'result' && typeof ev.result === 'string') {
+        resultText = ev.result;
+      } else if (ev.type === 'assistant') {
+        const t = extractText(ev);
+        if (t.length > 0) assistantParts.push(t);
+      } else if (ev.type === 'stream_event') {
+        const t = extractText(ev);
+        if (t.length > 0) deltaParts.push(t);
+      } else {
+        const t = extractText(ev);
+        if (t.length > 0) deltaParts.push(t);
+      }
+
       if (commandName.length > 0 && !triggered) {
         if (isSkillTrigger(ev, commandName)) triggered = true;
       }
@@ -249,6 +412,18 @@ export class SpawnClaudeCli implements IClaudeCli {
       }
     });
 
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      // 只保留前 4KB stderr，防止恶意/异常输出爆内存。
+      if (stderrBuf.length < 4096) {
+        stderrBuf += chunk.toString('utf-8');
+      }
+    });
+
+    // spawn 失败（ENOENT 等）走 'error' 事件，不会触发 'close' 时带退出码。
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      spawnError = `spawn_error ${err.code ?? ''}: ${err.message}`;
+    });
+
     const exitCode: number | null = await new Promise((resolve) => {
       child.on('close', (code) => resolve(code));
       child.on('error', () => resolve(null));
@@ -258,13 +433,25 @@ export class SpawnClaudeCli implements IClaudeCli {
     if (buffer.length > 0) onLine(buffer);
     cleanupCmd?.();
 
+    // 文本优先级：result（最终）→ assistant（兜底）→ deltas（更早期形态）
+    let text: string;
+    if (resultText !== null) {
+      text = resultText;
+    } else if (assistantParts.length > 0) {
+      text = assistantParts.join('');
+    } else {
+      text = deltaParts.join('');
+    }
+
     return {
       triggered,
       events,
-      text: textParts.join(''),
+      text,
       exitCode,
       wallClockSeconds: (Date.now() - start) / 1000,
       timedOut,
+      ...(spawnError !== null ? { spawnError } : {}),
+      ...(stderrBuf.length > 0 ? { stderr: stderrBuf } : {}),
     };
   }
 }

@@ -148,12 +148,7 @@ export class LlmClient {
     if (opts.system !== undefined) params.system = opts.system;
     if (opts.temperature !== undefined) params.temperature = opts.temperature;
 
-    let resp;
-    try {
-      resp = await this.client.messages.create(params);
-    } catch (err: unknown) {
-      throw classifyError(err);
-    }
+    const resp = await callWithRetry(() => this.client.messages.create(params));
 
     const text = resp.content
       .filter((b) => b.type === 'text' && typeof b.text === 'string')
@@ -186,6 +181,57 @@ export class LlmClient {
     this.inputTokens = 0;
     this.outputTokens = 0;
   }
+}
+
+/**
+ * 对瞬态错误（429 rate-limit / 5xx / 网络）做有限指数退避重试。
+ * 不重试鉴权错误（401/403）和 4xx 业务错误。
+ *
+ * 默认：最多 3 次（首次 + 2 次重试），延迟 500ms / 2000ms（带 ±25% jitter）。
+ * 通过 SKILL_EVOL_LLM_RETRY=0 关闭重试以保留旧行为。
+ * 测试可调用 _setLlmRetry 在 runtime 改这两个常量。
+ */
+let llmRetryMax = (() => {
+  const env = process.env.SKILL_EVOL_LLM_RETRY;
+  if (env === undefined) return 2;
+  const n = Number.parseInt(env, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 2;
+})();
+let llmRetryBaseMs = 500;
+
+/** 仅测试用：覆盖重试参数。 */
+export function _setLlmRetry(opts: { max?: number; baseMs?: number }): void {
+  if (typeof opts.max === 'number') llmRetryMax = opts.max;
+  if (typeof opts.baseMs === 'number') llmRetryBaseMs = opts.baseMs;
+}
+
+async function callWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt <= llmRetryMax; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      const classified = classifyError(err);
+      lastErr = classified;
+      if (
+        !(classified instanceof LlmRateLimitError) &&
+        !(classified instanceof LlmTransientError)
+      ) {
+        throw classified;
+      }
+      if (attempt < llmRetryMax) {
+        const backoff = llmRetryBaseMs * Math.pow(4, attempt);
+        const jitter = backoff * 0.25 * (Math.random() * 2 - 1);
+        await sleep(Math.max(0, Math.floor(backoff + jitter)));
+        continue;
+      }
+    }
+  }
+  throw lastErr ?? new LlmTransientError('Anthropic call failed: unknown');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((res) => setTimeout(res, ms));
 }
 
 /** 把 SDK 抛出的错误按 status / 类型分到对应的应用层错误类。 */

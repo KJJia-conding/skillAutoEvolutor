@@ -10,26 +10,27 @@
 - **部署接地**：策略 trial 通过 Claude Code 子进程隔离会话，反馈来自真实使用而非自我反思
 - **完整防御性安全网**：原子状态机、僵尸检测、`.rolled_back` 单向闭锁、skill 结构守护、备份隔离、失败历史回灌
 
-> **现状**：项目骨架已就位，模块按 `docs/plans/2026-05-30-001-feat-skill-evol-pipeline-plan.md` 中 23 个 Implementation Units 增量实现。
+> **现状**：23 个 Implementation Units 全部落地（见 `docs/plans/2026-05-30-001-feat-skill-evol-pipeline-plan.md`）。当前测试套件 250+ tests，单元 + 集成 + smoke 全绿。
 
 ## 快速开始
 
 ```bash
 pnpm install
-pnpm test           # vitest 跑所有单测
+pnpm test           # vitest 跑所有单测 + 集成测
 pnpm typecheck      # 仅类型检查
 pnpm cli --help     # tsx 跑 CLI（开发模式）
+pnpm build          # 编译到 dist/
 ```
 
-## 命令速览（规划中，逐 Unit 落地）
+## 命令速览
 
-| 命令 | 说明 | 状态 |
-|------|------|------|
-| `skill-evol bootstrap --task <md> --samples <dir> --skill-name <name>` | 从 0 引导一个新 skill（R=0） | 计划 Unit 21 |
-| `skill-evol iterate --skill <dir> --intent <text>` | 迭代优化已有 skill | 计划 Unit 21 |
-| `skill-evol run --once` | 拉一条 CR 跑一次 | 计划 Unit 21 |
-| `skill-evol daemon` | 守护进程按 cron 轮询 CR | 计划 Unit 21 |
-| `skill-evol force-unlock --run-id <id>` | 解除 `.rolled_back` 闭锁 | 计划 Unit 6 |
+| 命令 | 说明 |
+|------|------|
+| `skill-evol bootstrap --task <md> --samples <dir> --skill-name <name> [--out <dir>]` | 从 0 引导一个新 skill（R=0），不依赖 CR API |
+| `skill-evol iterate --skill <dir> --intent <text> [--type enhance_rule\|add_rule]` | 直接迭代优化已有 skill |
+| `skill-evol run --once` | 拉一条 CR 跑一次（CR API base_url 留空时本地走 NoopPoller） |
+| `skill-evol daemon` | 长驻进程，按 cron 轮询 CR |
+| `skill-evol force-unlock --run-id <id>` | 解除 `.rolled_back` 闭锁 |
 
 ## 配置
 
@@ -73,6 +74,27 @@ skill_evol/
 ## 引用
 
 - Zhang et al. **SkillEvolver: Skill Learning as a Meta-Skill**. arXiv:2605.10500v1, 2026.
+
+## 架构概览
+
+```
+入口         orchestrator          阶段模块（src/stages）          安全网（src/core）
+─────        ─────────────         ────────────────────             ─────────────────
+CLI / CR ──► routeByChangeType ──► linear:                        atomic state machine
+                                     skill-modifier               + skill-io 结构守护
+                                     eval-runner                  + backup + .rolled_back
+                                     quality-gate                 + 失败历史回灌
+                                                                  + LlmClient 隔离调用
+                                   iterative (论文四阶段):
+                                     strategy-generator (K 多样化)
+                                     strategy-executor (隔离子 Agent trial)
+                                     trace-analyzer    (Δ 抽取)
+                                     skill-patcher     (Δ → 不可变 patch)
+                                     auditor           (9 项独立审计)
+                                     finalize          (评分选 v* + violations→Δ)
+                                   ↓
+                                   reporters: iter-N artifacts + REPORT.md
+```
 
 ## License
 

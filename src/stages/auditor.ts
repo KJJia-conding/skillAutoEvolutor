@@ -66,7 +66,7 @@ async function runOneCheck(
       task: opts.task,
       trials: opts.trials,
     }),
-    maxTokens: 512,
+    maxTokens: 1536,
   });
   const reply = parseCheckReply(r.text);
   if (reply.passed) return null;

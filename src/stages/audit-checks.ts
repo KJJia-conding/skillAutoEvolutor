@@ -46,9 +46,49 @@ function trialsSummary(trials: TrialResult[]): string {
     .join('\n');
 }
 
+/** Body 截断阈值：足够给 isolated LLM 看完一个常规 SKILL.md。 */
+const BODY_SNIPPET_LIMIT = 24_000;
+
 function skillSnippet(skill: Skill): string {
-  const body = skill.body.slice(0, 1800);
-  return `# Candidate body\n\n${body}`;
+  const body = skill.body;
+  if (body.length <= BODY_SNIPPET_LIMIT) {
+    return `# Candidate body (full, ${body.length} chars)\n\n${body}`;
+  }
+  const head = body.slice(0, BODY_SNIPPET_LIMIT);
+  return [
+    `# Candidate body (TRIMMED for audit context: showing first ${BODY_SNIPPET_LIMIT} of ${body.length} chars)`,
+    `# NOTE: trimming is an audit-side display limit, not a defect of the candidate. Do NOT report "content truncated" unless the original body itself ends mid-sentence.`,
+    '',
+    head,
+  ].join('\n');
+}
+
+/**
+ * 把 candidate 真实附带的 references / scripts 文件清单交给 audit LLM，
+ * 避免 XRef / Untraceable 把已存在文件误判成不可达引用。
+ */
+function attachmentManifest(skill: Skill): string {
+  const refs = Object.keys(skill.references).sort();
+  const scripts = Object.keys(skill.scripts).sort();
+  const lines: string[] = ['# Bundled assets shipped with this skill'];
+  if (refs.length === 0) {
+    lines.push('- references/: (none)');
+  } else {
+    lines.push('- references/:');
+    for (const r of refs) lines.push(`    - references/${r}`);
+  }
+  if (scripts.length === 0) {
+    lines.push('- scripts/: (none)');
+  } else {
+    lines.push('- scripts/:');
+    for (const s of scripts) lines.push(`    - scripts/${s}`);
+  }
+  lines.push(
+    '',
+    'When auditing XRef / Untraceable: any path under `references/` or `scripts/`',
+    'listed above IS reachable at runtime. Do NOT flag those as broken or untraceable.',
+  );
+  return lines.join('\n');
 }
 
 function ctxSnippet(task: TaskContext): string {
@@ -73,9 +113,15 @@ function makeCheck(
         focusInstruction,
       ].join('\n'),
     buildUser: ({ candidate, task, trials }) =>
-      [skillSnippet(candidate), '', ctxSnippet(task), '', trialsSummary(trials)].join(
-        '\n',
-      ),
+      [
+        skillSnippet(candidate),
+        '',
+        attachmentManifest(candidate),
+        '',
+        ctxSnippet(task),
+        '',
+        trialsSummary(trials),
+      ].join('\n'),
   };
 }
 
@@ -84,13 +130,22 @@ export const AUDIT_CHECKS: AuditCheckSpec[] = [
     1,
     'Framing',
     true,
-    'Detect when the skill body fails to clearly frame WHEN to engage and WHAT outcome it owns.',
+    [
+      'Detect when the skill body fails to clearly frame WHEN to engage and WHAT outcome it owns.',
+      'Pass if the body has a description / front section that names the trigger conditions and the deliverable, even if later phases are detailed elsewhere.',
+      'Do NOT fail for "missing later phases" or "truncated content" unless the body itself ends mid-sentence with no closing structure.',
+    ].join(' '),
   ),
   makeCheck(
     2,
     'Literals',
     true,
-    'Detect when training-example literal strings (specific names, IDs, paths) are baked into rules in a way that does not generalize.',
+    [
+      'Detect when training-example literal strings (specific case names, customer IDs, ad-hoc filenames invented during one trial) are baked into rules in a way that does not generalize.',
+      'A skill that legitimately targets a domain (e.g. "lyrics review", "PR review") may name that domain in its description and examples — that is NOT a Literals violation.',
+      'A reference to a bundled asset listed under "Bundled assets" is also NOT a Literals violation.',
+      'Only fail when a literal value (name, id, path) is hard-wired into a RULE such that swapping the example invalidates the rule.',
+    ].join(' '),
   ),
   makeCheck(
     '2b',
@@ -102,7 +157,11 @@ export const AUDIT_CHECKS: AuditCheckSpec[] = [
     3,
     'Untraceable',
     false,
-    'Detect references to URLs / files / agents that the running agent cannot actually access.',
+    [
+      'Detect references to URLs / files / agents that the running agent cannot actually access.',
+      'Files listed under "Bundled assets shipped with this skill" ARE accessible — do NOT flag them.',
+      'Only flag external HTTP URLs without fallback content, paths to user-local filesystems, or agent handoffs to systems not described in the skill.',
+    ].join(' '),
   ),
   makeCheck(
     4,
@@ -114,13 +173,20 @@ export const AUDIT_CHECKS: AuditCheckSpec[] = [
     5,
     'Coverage',
     false,
-    'Detect important task patterns observed in trials that the skill body does not address.',
+    [
+      'Detect important task patterns observed in trials that the skill body does not address.',
+      'Do NOT fail merely because some phases or sections look short — only fail when a concrete pattern visible in the trial outputs is unmentioned in the body.',
+    ].join(' '),
   ),
   makeCheck(
     6,
     'XRef',
     true,
-    'Detect broken cross-references: section pointers, “see Section X” when X does not exist, or contradictory rules.',
+    [
+      'Detect broken cross-references: section pointers, "see Section X" when X does not exist, or contradictory rules.',
+      'A path like `references/foo.md` or `scripts/bar.ts` IS a valid cross-reference if it appears in the "Bundled assets" manifest. Do NOT flag those.',
+      'Only flag references to sections / files that genuinely cannot be located.',
+    ].join(' '),
   ),
   makeCheck(
     7,
